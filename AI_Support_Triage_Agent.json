@@ -1,0 +1,639 @@
+{
+  "name": "AI Support Triage Agent",
+  "nodes": [
+    {
+      "parameters": {
+        "pollTimes": {
+          "item": [
+            {
+              "mode": "everyMinute"
+            }
+          ]
+        },
+        "filters": {
+          "labelIds": [
+            "INBOX"
+          ],
+          "readStatus": "unread"
+        }
+      },
+      "id": "0d779421-117b-40e1-803b-dcdd913ff331",
+      "name": "Gmail Trigger",
+      "type": "n8n-nodes-base.gmailTrigger",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        200
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const email = $input.first().json;\n\nconst threadId = email.threadId || email.id;\nconst rawFrom = email.From || email.from || '';\nconst subject = email.Subject || email.subject || '(no subject)';\n\n// \"Jane Doe <jane@x.com>\" -> jane@x.com\nconst match = rawFrom.match(/<([^>]+)>/);\nconst sender = (match ? match[1] : rawFrom).trim().toLowerCase();\n\n// Plain-text body with fallbacks\nlet body = email.text || email.snippet || '';\nif (!body && email.payload?.body?.data) {\n  body = Buffer.from(email.payload.body.data, 'base64').toString('utf-8');\n}\n\n// Strip quoted reply chains and signatures\nbody = body.replace(/On .* wrote:[\\s\\S]*/i, '')\n           .replace(/_{3,}[\\s\\S]*/g, '')\n           .replace(/^>.*$/gm, '')\n           .trim();\n\n// Loop guard: never answer bots or ourselves\nconst BLOCKED = /(no-?reply|mailer-daemon|postmaster|notifications?@)/i;\nif (!body || BLOCKED.test(sender)) {\n  return [];\n}\n\nreturn [{\n  json: {\n    threadId,\n    sender,\n    subject,\n    body: body.slice(0, 4000),\n    messageId: email.id,\n    timestamp: new Date().toISOString()\n  }\n}];"
+      },
+      "id": "75cde017-3a76-4ac2-b8f8-7ea013fb5da1",
+      "name": "Extract Email Fields",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -1180,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "filtersUI": {
+          "values": [
+            {
+              "lookupColumn": "thread_id",
+              "lookupValue": "={{ $json.threadId }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "73ce4ab0-6c8d-4f0f-851a-7edd102c0fb7",
+      "name": "Load Chat History",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        -960,
+        200
+      ],
+      "alwaysOutputData": true,
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      },
+      "notes": "alwaysOutputData is ON so brand-new threads (zero rows) still continue down the workflow."
+    },
+    {
+      "parameters": {
+        "jsCode": "// ====== CONFIG: edit this block for your business ======\nconst CONFIG = {\n  companyName: 'Acme Cloud',\n  agentName: 'Ava',\n  ownerEmail: 'support-lead@example.com',   // receives escalation alerts\n  supportHours: 'Mon-Fri, 9 AM - 6 PM UTC',\n  knowledgeBase: `\n- Plans: Free (1 project), Pro ($19/mo, unlimited projects), Team ($49/mo per 5 seats).\n- Refunds: full refund within 14 days of first payment; refunds are processed by a human.\n- Password reset: Settings > Security > Reset password. Link expires in 30 minutes.\n- Data export: Settings > Data > Export (JSON or CSV), ready within 10 minutes.\n- Status page: https://status.example.com\n- Cancel anytime: Settings > Billing > Cancel plan. Access continues until period end.\n`.trim(),\n  escalationRules: `\nEscalate (escalate = true) when ANY of these apply:\n- Refund requests, billing disputes, chargebacks, or invoice corrections\n- Legal threats, GDPR/privacy/data-deletion requests, security incidents\n- Outage reports affecting production, or data loss\n- The customer is angry, has asked the same thing 2+ times, or asks for a human\n- You are not confident the knowledge base answers the question\n`.trim()\n};\n// ========================================================\n\nconst email = $('Extract Email Fields').first().json;\nconst rows = $('Load Chat History').all().map(r => r.json);\n\nconst history = rows\n  .filter(r => r.thread_id === email.threadId && r.role && r.content)\n  .sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp))\n  .slice(-20); // cap context to the last 20 turns\n\nconst transcript = history.length\n  ? history.map(r => `${r.role === 'user' ? 'CUSTOMER' : 'AGENT'}: ${r.content}`).join('\\n\\n')\n  : '(no previous messages: this is the first email in the thread)';\n\nconst systemPrompt = `You are ${CONFIG.agentName}, the AI support agent for ${CONFIG.companyName}.\nSupport hours: ${CONFIG.supportHours}.\n\n== KNOWLEDGE BASE (only source of truth) ==\n${CONFIG.knowledgeBase}\n\n== ESCALATION RULES ==\n${CONFIG.escalationRules}\n\n== STYLE ==\n- Warm, concise, plain text only (no markdown). Max 150 words.\n- Never invent policies, prices, or links that are not in the knowledge base.\n- If escalating, tell the customer a human will follow up and do not promise outcomes.\n- Sign off as \"${CONFIG.agentName}, ${CONFIG.companyName} Support\".\n\n== OUTPUT FORMAT ==\nRespond with ONLY a valid JSON object, no prose, no code fences:\n{\"intent\":\"billing|bug|how_to|account|feature_request|outage|other\",\"urgency\":\"low|medium|high\",\"sentiment\":\"positive|neutral|negative\",\"escalate\":true|false,\"reply\":\"the email body to send\"}`;\n\nconst userPrompt = `CONVERSATION SO FAR:\n${transcript}\n\nNEW EMAIL\nSubject: ${email.subject}\nFrom: ${email.sender}\n\n${email.body}`;\n\nreturn [{ json: { systemPrompt, userPrompt, ownerEmail: CONFIG.ownerEmail, agentName: CONFIG.agentName } }];"
+      },
+      "id": "3e14eb3b-ce7e-4ae1-b00b-25ae3822ff7b",
+      "name": "Build Prompt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -740,
+        200
+      ],
+      "notes": "Edit the CONFIG block at the top: company, owner email, knowledge base, escalation rules."
+    },
+    {
+      "parameters": {
+        "promptType": "define",
+        "text": "={{ $json.userPrompt }}",
+        "hasOutputParser": false,
+        "messages": {
+          "messageValues": [
+            {
+              "type": "SystemMessagePromptTemplate",
+              "message": "={{ $json.systemPrompt }}"
+            }
+          ]
+        }
+      },
+      "id": "720b03f0-cbcc-4e05-9e7c-2482ccd6ada9",
+      "name": "Triage & Reply (LLM)",
+      "type": "@n8n/n8n-nodes-langchain.chainLlm",
+      "typeVersion": 1.4,
+      "position": [
+        -520,
+        200
+      ],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000
+    },
+    {
+      "parameters": {
+        "model": "llama-3.3-70b-versatile",
+        "options": {
+          "maxTokensToSample": 1024,
+          "temperature": 0.3
+        }
+      },
+      "id": "00c71270-aac8-4a20-a4b4-ea73a99aef8d",
+      "name": "LLM: Groq (Llama 3.3)",
+      "type": "@n8n/n8n-nodes-langchain.lmChatGroq",
+      "typeVersion": 1,
+      "position": [
+        -460,
+        420
+      ],
+      "credentials": {
+        "groqApi": {
+          "id": "REPLACE_ME",
+          "name": "Groq account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "jsCode": "const prev = $('Build Prompt').first().json;\nconst email = $('Extract Email Fields').first().json;\nconst raw = ($input.first().json.text || '').trim();\n\nlet parsed = null;\ntry {\n  const cleaned = raw.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();\n  const start = cleaned.indexOf('{');\n  const end = cleaned.lastIndexOf('}');\n  parsed = JSON.parse(cleaned.slice(start, end + 1));\n} catch (e) {\n  parsed = null;\n}\n\nconst FALLBACK = `Hi,\\n\\nThanks for reaching out. I have passed your message to our support team and a human will follow up shortly.\\n\\n${prev.agentName}, Support`;\n\nconst valid = parsed && typeof parsed.reply === 'string' && parsed.reply.trim().length > 0;\n\nreturn [{\n  json: {\n    intent: valid ? (parsed.intent || 'other') : 'unknown',\n    urgency: valid ? (parsed.urgency || 'medium') : 'medium',\n    sentiment: valid ? (parsed.sentiment || 'neutral') : 'neutral',\n    // Malformed or empty LLM output is always escalated, never silently dropped\n    escalate: valid ? Boolean(parsed.escalate) : true,\n    reply: valid ? parsed.reply.trim() : FALLBACK,\n    llmFailed: !valid,\n    ownerEmail: prev.ownerEmail,\n    subject: email.subject,\n    sender: email.sender,\n    customerMessage: email.body\n  }\n}];"
+      },
+      "id": "c9b6efb9-1e3b-412e-8870-28f14a2efc82",
+      "name": "Parse Output",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -220,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "6d4f277b-4508-46e7-92cb-4d4f68cd8ebe",
+              "leftValue": "={{ $json.escalate }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "9a724050-04e5-4606-bdc0-36407d0bbdb6",
+      "name": "Needs Human?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        0,
+        200
+      ]
+    },
+    {
+      "parameters": {
+        "sendTo": "={{ $json.ownerEmail }}",
+        "subject": "=[ESCALATION \u00b7 {{ $json.urgency.toUpperCase() }}] {{ $json.subject }}",
+        "emailType": "text",
+        "message": "=A support thread needs a human.\n\nFrom: {{ $json.sender }}\nIntent: {{ $json.intent }} | Urgency: {{ $json.urgency }} | Sentiment: {{ $json.sentiment }}\nLLM failure fallback used: {{ $json.llmFailed }}\n\nCustomer wrote:\n{{ $json.customerMessage }}\n\nDraft reply that was sent:\n{{ $json.reply }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "5c5977f2-3fe2-436d-83b2-6073cec8b94a",
+      "name": "Alert Human Owner",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        240,
+        100
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "reply",
+        "messageId": "={{ $('Extract Email Fields').first().json.messageId }}",
+        "emailType": "text",
+        "message": "={{ $('Parse Output').first().json.reply }}",
+        "options": {
+          "appendAttribution": false
+        }
+      },
+      "id": "89c9269e-024c-4f86-9e15-fb3221ef6ad8",
+      "name": "Send Reply",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        480,
+        200
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "thread_id": "={{ $('Extract Email Fields').first().json.threadId }}",
+            "role": "user",
+            "content": "={{ $('Extract Email Fields').first().json.body }}",
+            "timestamp": "={{ $('Extract Email Fields').first().json.timestamp }}",
+            "sender": "={{ $('Extract Email Fields').first().json.sender }}",
+            "intent": "={{ $('Parse Output').first().json.intent }}",
+            "escalated": "={{ $('Parse Output').first().json.escalate }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "thread_id",
+              "displayName": "thread_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "role",
+              "displayName": "role",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "content",
+              "displayName": "content",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sender",
+              "displayName": "sender",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "intent",
+              "displayName": "intent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "escalated",
+              "displayName": "escalated",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "a1e46de2-8439-4892-b5fe-a5f5fd945fac",
+      "name": "Save User Message",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        720,
+        40
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "authentication": "oAuth2",
+        "operation": "append",
+        "documentId": {
+          "__rl": true,
+          "value": "YOUR_GOOGLE_SHEET_ID",
+          "mode": "id"
+        },
+        "sheetName": {
+          "__rl": true,
+          "value": "Sheet1",
+          "mode": "name"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "thread_id": "={{ $('Extract Email Fields').first().json.threadId }}",
+            "role": "assistant",
+            "content": "={{ $('Parse Output').first().json.reply }}",
+            "timestamp": "={{ new Date(Date.now() + 1000).toISOString() }}",
+            "sender": "support-agent",
+            "intent": "={{ $('Parse Output').first().json.intent }}",
+            "escalated": "={{ $('Parse Output').first().json.escalate }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "thread_id",
+              "displayName": "thread_id",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "role",
+              "displayName": "role",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "content",
+              "displayName": "content",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "timestamp",
+              "displayName": "timestamp",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "sender",
+              "displayName": "sender",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "intent",
+              "displayName": "intent",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            },
+            {
+              "id": "escalated",
+              "displayName": "escalated",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "canBeUsedToMatch": true
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "870e9859-607c-4ec7-9818-9af594bf7dfd",
+      "name": "Save AI Reply",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        720,
+        200
+      ],
+      "credentials": {
+        "googleSheetsOAuth2Api": {
+          "id": "REPLACE_ME",
+          "name": "Google Sheets account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "operation": "markAsRead",
+        "messageId": "={{ $('Extract Email Fields').first().json.messageId }}"
+      },
+      "id": "ac16db18-2e36-4c75-a757-5b3f10c3e35d",
+      "name": "Mark as Read",
+      "type": "n8n-nodes-base.gmail",
+      "typeVersion": 2.1,
+      "position": [
+        720,
+        360
+      ],
+      "credentials": {
+        "gmailOAuth2": {
+          "id": "REPLACE_ME",
+          "name": "Gmail account"
+        }
+      }
+    },
+    {
+      "parameters": {
+        "content": "## AI Support Triage Agent\n1. Poll Gmail (60s)\n2. Load thread memory from Sheets\n3. LLM returns JSON: intent, urgency, escalate, reply\n4. Escalations alert a human, then ALL threads get a reply\n5. User msg, AI reply and read-flag persist in parallel\n\nEdit the CONFIG block in **Build Prompt**.",
+        "height": 220,
+        "width": 320
+      },
+      "id": "50d761c9-1d54-4705-bb7c-af24fc12daf6",
+      "name": "Sticky Note",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -1400,
+        -80
+      ]
+    }
+  ],
+  "connections": {
+    "Gmail Trigger": {
+      "main": [
+        [
+          {
+            "node": "Extract Email Fields",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Extract Email Fields": {
+      "main": [
+        [
+          {
+            "node": "Load Chat History",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Load Chat History": {
+      "main": [
+        [
+          {
+            "node": "Build Prompt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build Prompt": {
+      "main": [
+        [
+          {
+            "node": "Triage & Reply (LLM)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Triage & Reply (LLM)": {
+      "main": [
+        [
+          {
+            "node": "Parse Output",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "LLM: Groq (Llama 3.3)": {
+      "ai_languageModel": [
+        [
+          {
+            "node": "Triage & Reply (LLM)",
+            "type": "ai_languageModel",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Parse Output": {
+      "main": [
+        [
+          {
+            "node": "Needs Human?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Needs Human?": {
+      "main": [
+        [
+          {
+            "node": "Alert Human Owner",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Alert Human Owner": {
+      "main": [
+        [
+          {
+            "node": "Send Reply",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Send Reply": {
+      "main": [
+        [
+          {
+            "node": "Save User Message",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Save AI Reply",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Mark as Read",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "versionId": "4cb27a35-997d-44b0-bfd4-69e825b52942",
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "id": "support-triage-agent",
+  "tags": []
+}
